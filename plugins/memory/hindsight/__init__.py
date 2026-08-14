@@ -556,6 +556,15 @@ def _build_embedded_profile_env(config: dict[str, Any], *, llm_api_key: str | No
     return env_values
 
 
+def _embedded_profile_config_changed(saved: dict[str, str], expected: dict[str, str]) -> bool:
+    """Compare Hermes-owned profile config while ignoring runtime-assigned keys."""
+    managed_keys = set(expected) | {
+        "HINDSIGHT_API_LLM_BASE_URL",
+        "HINDSIGHT_EMBED_DAEMON_IDLE_TIMEOUT",
+    }
+    return any(saved.get(key) != expected.get(key) for key in managed_keys)
+
+
 def _embedded_profile_env_path(config: dict[str, Any]):
     from pathlib import Path
 
@@ -719,6 +728,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._timeout = _DEFAULT_TIMEOUT
         self._idle_timeout = _DEFAULT_IDLE_TIMEOUT
         self._prefetch_result = ""
+        self._prefetch_error = ""
         self._prefetch_lock = threading.Lock()
         self._prefetch_thread = None
         # Single-writer model for retain. sync_turn() enqueues; the writer
@@ -1675,7 +1685,7 @@ class HindsightMemoryProvider(MemoryProvider):
                     profile_env = _embedded_profile_env_path(self._config)
                     expected_env = _build_embedded_profile_env(self._config)
                     saved = _load_simple_env(profile_env)
-                    config_changed = saved != expected_env
+                    config_changed = _embedded_profile_config_changed(saved, expected_env)
 
                     if config_changed:
                         profile_env = _materialize_embedded_profile_env(self._config)
@@ -1723,7 +1733,16 @@ class HindsightMemoryProvider(MemoryProvider):
             self._prefetch_thread.join(timeout=3.0)
         with self._prefetch_lock:
             result = self._prefetch_result
+            error = self._prefetch_error
             self._prefetch_result = ""
+            self._prefetch_error = ""
+        if error:
+            return (
+                "# Hindsight Memory — DEGRADED\n"
+                "Automatic semantic-memory recall failed. The semantic memory context may be "
+                "incomplete for this turn; explicitly tell the user that memory quality "
+                "is reduced and use flat memory plus session search as a labeled fallback."
+            )
         if not result:
             logger.debug("Prefetch: no results available")
             return ""
@@ -1780,11 +1799,14 @@ class HindsightMemoryProvider(MemoryProvider):
                     num_results = len(resp.results) if resp.results else 0
                     logger.debug("Prefetch: recall returned %d results", num_results)
                     text = "\n".join(f"- {r.text}" for r in resp.results if r.text) if resp.results else ""
-                if text:
-                    with self._prefetch_lock:
+                with self._prefetch_lock:
+                    self._prefetch_error = ""
+                    if text:
                         self._prefetch_result = text
             except Exception as e:
                 logger.debug("Hindsight prefetch failed: %s", e, exc_info=True)
+                with self._prefetch_lock:
+                    self._prefetch_error = "automatic recall failed"
 
         self._prefetch_thread = threading.Thread(target=_run, daemon=True, name="hindsight-prefetch")
         self._prefetch_thread.start()
@@ -2154,6 +2176,7 @@ class HindsightMemoryProvider(MemoryProvider):
             self._prefetch_thread.join(timeout=3.0)
         with self._prefetch_lock:
             self._prefetch_result = ""
+            self._prefetch_error = ""
 
         # 3. Now rotate to the new session.
         if parent_session_id:

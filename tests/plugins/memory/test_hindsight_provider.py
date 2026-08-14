@@ -26,6 +26,7 @@ from plugins.memory.hindsight import (
     _load_config,
     _load_simple_env,
     _build_embedded_profile_env,
+    _embedded_profile_config_changed,
     _normalize_observation_scopes,
     _normalize_retain_tags,
     _resolve_bank_id_template,
@@ -328,6 +329,19 @@ class TestConfig:
 
         assert env["HINDSIGHT_EMBED_DAEMON_IDLE_TIMEOUT"] == "0"
 
+    def test_embedded_profile_config_ignores_runtime_port_but_detects_stale_config(self):
+        expected = _build_embedded_profile_env({
+            "llm_provider": "openai",
+            "llm_model": "gpt-4o-mini",
+            "idle_timeout": 300,
+        })
+        saved = {**expected, "HINDSIGHT_API_PORT": "9177"}
+
+        assert _embedded_profile_config_changed(saved, expected) is False
+
+        saved["HINDSIGHT_API_LLM_BASE_URL"] = "https://stale.example/v1"
+        assert _embedded_profile_config_changed(saved, expected) is True
+
 
     def test_get_client_passes_idle_timeout_to_hindsight_embedded(self, monkeypatch):
         captured = {}
@@ -540,6 +554,18 @@ class TestToolHandlers:
 class TestPrefetch:
     def test_prefetch_returns_empty_when_no_result(self, provider):
         assert provider.prefetch("test") == ""
+
+    def test_prefetch_surfaces_automatic_recall_failure(self, provider):
+        provider._client.arecall = AsyncMock(side_effect=RuntimeError("backend unavailable"))
+
+        provider.queue_prefetch("next turn query")
+        if provider._prefetch_thread:
+            provider._prefetch_thread.join(timeout=5.0)
+
+        result = provider.prefetch("following turn")
+        assert "Hindsight Memory — DEGRADED" in result
+        assert "semantic memory context may be incomplete for this turn" in result
+        assert "backend unavailable" not in result
 
 
     def test_queue_prefetch_skipped_in_tools_mode(self, provider_with_config):
