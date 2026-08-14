@@ -216,6 +216,27 @@ def activate_durable_lazy_target() -> None:
     security rationale). Never raises; a missing/empty target is a no-op.
     """
     if not os.environ.get("HERMES_LAZY_INSTALL_TARGET", "").strip():
+        # The normal CLI loads profile .env after this bootstrap import. Read
+        # only this non-secret routing key early so durable optional packages
+        # installed on a prior run are importable before backend probes.
+        try:
+            home = os.environ.get("HERMES_HOME", "").strip()
+            env_path = (
+                os.path.join(home, ".env")
+                if home
+                else os.path.expanduser("~/.hermes/.env")
+            )
+            with open(env_path, encoding="utf-8") as env_file:
+                for raw_line in env_file:
+                    line = raw_line.strip()
+                    if line.startswith("HERMES_LAZY_INSTALL_TARGET="):
+                        value = line.split("=", 1)[1].strip().strip('"').strip("'")
+                        if value:
+                            os.environ["HERMES_LAZY_INSTALL_TARGET"] = value
+                        break
+        except OSError:
+            pass
+    if not os.environ.get("HERMES_LAZY_INSTALL_TARGET", "").strip():
         return
     try:
         from tools import lazy_deps
