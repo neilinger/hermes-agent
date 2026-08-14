@@ -248,6 +248,33 @@ class TestGeneratedSystemdUnits:
         assert "<key>NumberOfFiles</key>" in plist
         assert "<integer>65536</integer>" in plist
 
+    def test_launchd_plist_persists_explicit_kanban_root(self, tmp_path, monkeypatch):
+        kanban_home = tmp_path / "profile-home"
+        monkeypatch.setenv("HERMES_KANBAN_HOME", str(kanban_home))
+        monkeypatch.setenv("HERMES_KANBAN_BOARD", "skunkworks")
+        lazy_target = tmp_path / "lazy-packages"
+        monkeypatch.setenv("HERMES_LAZY_INSTALL_TARGET", str(lazy_target))
+
+        plist = gateway_cli.generate_launchd_plist()
+
+        assert "<key>HERMES_KANBAN_HOME</key>" in plist
+        assert f"<string>{kanban_home}</string>" in plist
+        assert "<key>HERMES_KANBAN_BOARD</key>" in plist
+        assert "<string>skunkworks</string>" in plist
+        assert "<key>HERMES_LAZY_INSTALL_TARGET</key>" in plist
+        assert f"<string>{lazy_target}</string>" in plist
+
+    def test_launchd_plist_omits_unset_kanban_root(self, monkeypatch):
+        monkeypatch.delenv("HERMES_KANBAN_HOME", raising=False)
+        monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)
+        monkeypatch.delenv("HERMES_LAZY_INSTALL_TARGET", raising=False)
+
+        plist = gateway_cli.generate_launchd_plist()
+
+        assert "HERMES_KANBAN_HOME" not in plist
+        assert "HERMES_KANBAN_BOARD" not in plist
+        assert "HERMES_LAZY_INSTALL_TARGET" not in plist
+
     def test_launchd_plist_omits_nofile_block_when_disabled(self, monkeypatch):
         """runtime.nofile_soft_limit: 0/false/null disables the adjustment; the
         plist must then not contain a SoftResourceLimits block at all."""

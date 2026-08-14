@@ -4129,6 +4129,23 @@ def generate_launchd_plist() -> str:
     )
     prog_args_xml = "\n        ".join(prog_args)
 
+    # Preserve explicit Kanban-root routing in the generated service. Named
+    # profile gateways may own a profile-local board root; dropping these
+    # values on `hermes gateway start` silently points the regenerated service
+    # back at the shared default root and recreates cross-profile lock races.
+    kanban_env_xml = ""
+    for key in (
+        "HERMES_KANBAN_HOME",
+        "HERMES_KANBAN_BOARD",
+        "HERMES_LAZY_INSTALL_TARGET",
+    ):
+        value = get_env_value(key)
+        if value:
+            kanban_env_xml += (
+                f"\n        <key>{key}</key>\n"
+                f"        <string>{value}</string>"
+            )
+
     # Persist the configured RLIMIT_NOFILE floor into the service definition
     # itself. launchd starts children with a soft limit of 256 by default;
     # without this block every plist rewrite (e.g. `hermes gateway start`)
@@ -4174,6 +4191,7 @@ def generate_launchd_plist() -> str:
         <string>{venv_dir}</string>
         <key>HERMES_HOME</key>
         <string>{hermes_home}</string>
+        {kanban_env_xml}
     </dict>
 
     <key>LimitLoadToSessionType</key>
