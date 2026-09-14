@@ -47,6 +47,7 @@ def _clean_env(tmp_path, monkeypatch):
         "HINDSIGHT_API_KEY", "HINDSIGHT_API_URL", "HINDSIGHT_BANK_ID",
         "HINDSIGHT_BUDGET", "HINDSIGHT_MODE", "HINDSIGHT_TIMEOUT",
         "HINDSIGHT_IDLE_TIMEOUT", "HINDSIGHT_LLM_API_KEY",
+        "HINDSIGHT_EMBED_API_DATABASE_URL",
         "HINDSIGHT_RETAIN_TAGS", "HINDSIGHT_RETAIN_OBSERVATION_SCOPES",
         "HINDSIGHT_RETAIN_SOURCE",
         "HINDSIGHT_RETAIN_USER_PREFIX", "HINDSIGHT_RETAIN_ASSISTANT_PREFIX",
@@ -344,6 +345,24 @@ class TestConfig:
 
         assert env["HINDSIGHT_EMBED_DAEMON_IDLE_TIMEOUT"] == "0"
 
+    def test_embedded_profile_env_propagates_database_url_secret(self, monkeypatch):
+        database_url = "postgresql://memory-db.invalid:5432/hindsight"
+        monkeypatch.setattr(
+            "plugins.memory.hindsight.get_secret",
+            lambda key, default="": (
+                database_url
+                if key == "HINDSIGHT_EMBED_API_DATABASE_URL"
+                else default
+            ),
+        )
+
+        env = _build_embedded_profile_env({
+            "llm_provider": "openai",
+            "llm_api_key": "test-key",
+            "llm_model": "gpt-4o-mini",
+        })
+
+        assert env["HINDSIGHT_EMBED_API_DATABASE_URL"] == database_url
 
     def test_get_client_uses_embed_manager_without_importing_hindsight_all(self, monkeypatch):
         manager = MagicMock()

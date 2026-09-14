@@ -691,6 +691,10 @@ def _build_embedded_profile_env(config: dict[str, Any], *, llm_api_key: str | No
     if current_base_url:
         env_values["HINDSIGHT_API_LLM_BASE_URL"] = str(current_base_url)
 
+    database_url = get_secret("HINDSIGHT_EMBED_API_DATABASE_URL", "")
+    if database_url:
+        env_values["HINDSIGHT_EMBED_API_DATABASE_URL"] = str(database_url)
+
     idle_timeout = (
         config.get("idle_timeout")
         if config.get("idle_timeout") is not None
