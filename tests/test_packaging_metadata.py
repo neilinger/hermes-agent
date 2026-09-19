@@ -376,6 +376,40 @@ def _lazy_deps_by_feature():
     raise AssertionError("LAZY_DEPS dict literal not found in tools/lazy_deps.py")
 
 
+def test_hindsight_runtime_versions_stay_aligned():
+    """Every install/repair path must select one compatible Hindsight release line."""
+    import yaml
+    from packaging.requirements import Requirement
+    from packaging.version import Version
+
+    from hermes_cli.memory_dependencies import provider_dependency_plan
+    from plugins.memory.hindsight.settings import (
+        _CLIENT_RUNTIME_SPEC,
+        _EMBED_RUNTIME_SPEC,
+    )
+
+    data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    extra_specs = data["project"]["optional-dependencies"]["hindsight"]
+    assert extra_specs == [_CLIENT_RUNTIME_SPEC]
+    assert _lazy_deps_by_feature()["memory.hindsight"] == [_CLIENT_RUNTIME_SPEC]
+    assert all(
+        Version(version) in Requirement(_CLIENT_RUNTIME_SPEC).specifier
+        for version in _locked_versions("hindsight-client")
+    )
+
+    manifest = yaml.safe_load(
+        (REPO_ROOT / "plugins" / "memory" / "hindsight" / "plugin.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert manifest["pip_dependencies"] == [_CLIENT_RUNTIME_SPEC]
+    deps, timeout = provider_dependency_plan(
+        "hindsight", manifest=manifest, mode="local_embedded"
+    )
+    assert deps == [_CLIENT_RUNTIME_SPEC, _EMBED_RUNTIME_SPEC]
+    assert timeout == 600
+
+
 # Security-critical packages whose patched floor must be enforced on EVERY
 # install path, eager and lazy. test_pyproject_and_lazy_deps_pins_agree only
 # fires when a package is pinned in BOTH sources, so it cannot catch a lazy

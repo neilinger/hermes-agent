@@ -3,11 +3,13 @@ file the standalone ``hindsight-embed`` daemon consumes, and the health-grace ex
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import importlib
 import logging
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -62,37 +64,178 @@ def _export_port_health_grace_timeout(config: dict[str, Any]) -> None:
 
 
 def _check_local_runtime() -> tuple[bool, str | None]:
-    """Whether the local embedded stack imports cleanly (older CPUs: NumPy can raise
-    at import, so Hermes degrades instead of retrying a broken backend).
-    ``sentence_transformers`` is probed too: ``hindsight`` imports fine with a broken
-    embedding stack, and the daemon would then abort on every retain/recall."""
+    """Whether Hermes can manage a local embedded Hindsight daemon.
+
+    The lightweight manager launches the API in a version-matched, isolated
+    process. Importing the all-in-one ``hindsight`` facade here would pull its
+    server stack into Hermes and conflict with Hermes' own MCP runtime.
+    """
     try:
-        for module in ("hindsight", "hindsight_embed.daemon_embed_manager", "sentence_transformers"):
-            importlib.import_module(module)
+        from importlib.metadata import version
+        from packaging.specifiers import SpecifierSet
+        from packaging.version import Version
+
+        from .settings import _HINDSIGHT_RUNTIME_RANGE
+
+        client_module = importlib.import_module("hindsight_client")
+        embed_module = importlib.import_module("hindsight_embed")
+        if not hasattr(client_module, "Hindsight"):
+            raise ImportError("hindsight_client.Hindsight is unavailable")
+        if not callable(getattr(embed_module, "get_embed_manager", None)):
+            raise ImportError("hindsight_embed.get_embed_manager is unavailable")
+        supported = SpecifierSet(_HINDSIGHT_RUNTIME_RANGE)
+        for distribution in ("hindsight-client", "hindsight-embed"):
+            installed = version(distribution)
+            if Version(installed) not in supported:
+                raise ImportError(
+                    f"{distribution} {installed} is outside supported range "
+                    f"{_HINDSIGHT_RUNTIME_RANGE}"
+                )
         return True, None
     except Exception as exc:
         return False, str(exc)
 
 
 def _local_runtime_hint(reason: str | None) -> str:
-    """Install guidance when the local_embedded runtime is missing: ``plugin.yaml``
-    declares only ``hindsight-client``, so a hand-written config, the legacy
-    ``"mode": "local"`` alias or a restored backup hits ``No module named 'hindsight'``.
-
-    ``local_embedded`` imports ``from hindsight import HindsightEmbedded``, which is provided only by the
-    ``hindsight-all`` package (its wheel ships the top-level ``hindsight`` module).
-    NousResearch/hermes-agent#7718.
-    """
+    """Actionable guidance when either lightweight runtime package is missing."""
     text = (reason or "").lower()
-    if "no module named" in text and any(m in text for m in ("hindsight'", 'hindsight"', "hindsight_embed")):
+    if any(m in text for m in ("hindsight-embed", "hindsight_embed", "hindsight-client", "hindsight_client")):
         return (
-            f" Install the embedded runtime with: uv pip install --python "
-            f"{sys.executable} hindsight-all — or run 'hermes memory setup'. "
-            "(local_embedded needs the 'hindsight-all' package, which provides the "
-            "top-level 'hindsight' module; 'hindsight-client' alone only covers "
-            "cloud / local_external.)"
+            " Run 'hermes memory setup' to restore the supported local_embedded "
+            f"runtime (hindsight-client + hindsight-embed) for {sys.executable}."
         )
     return ""
+
+
+class _ManagedEmbeddedHindsight:
+    """HTTP client backed by Hindsight's out-of-process embed manager."""
+
+    def __init__(self, *, profile: str, daemon_config: dict[str, str]):
+        from hindsight_client import Hindsight
+        from hindsight_embed import get_embed_manager
+
+        self.profile = profile
+        self.config = dict(daemon_config)
+        self._client_type = Hindsight
+        self._manager = get_embed_manager()
+        self._client = None
+        self._state_lock = threading.Lock()
+        self._start_lock = threading.Lock()
+        self._closed = False
+        self._stop_daemon_on_close = False
+        self._stop_daemon_call_claimed = False
+
+    def _detach_client_locked(self):
+        client = self._client
+        self._client = None
+        return client
+
+    @staticmethod
+    def _close_sync_client(client) -> None:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                logger.debug("Error closing stale Hindsight client", exc_info=True)
+
+    def _ensure_started(self) -> None:
+        with self._state_lock:
+            if self._client is not None:
+                return
+            if self._closed:
+                raise RuntimeError("Cannot use embedded Hindsight after it has been closed")
+
+        # Starting the daemon can take minutes on a cold uvx cache. Keep that
+        # wait off the state lock so async shutdown never freezes the shared
+        # Hindsight event loop behind startup.
+        with self._start_lock:
+            with self._state_lock:
+                if self._client is not None:
+                    return
+                if self._closed:
+                    raise RuntimeError("Cannot use embedded Hindsight after it has been closed")
+            if not self._manager.ensure_running(self.config, self.profile):
+                raise RuntimeError(
+                    f"Failed to start daemon for Hindsight profile '{self.profile}'"
+                )
+            candidate = self._client_type(base_url=self._manager.get_url(self.profile))
+            with self._state_lock:
+                if not self._closed:
+                    self._client = candidate
+                    return
+                stop_after_start = self._stop_daemon_on_close
+            # Shutdown won the race while the daemon was starting. The new
+            # client has never served an async request, so sync close is safe.
+            self._close_sync_client(candidate)
+            if stop_after_start:
+                self._manager.stop(self.profile)
+            raise RuntimeError("Cannot use embedded Hindsight after it has been closed")
+
+    def __getattr__(self, name: str):
+        self._ensure_started()
+        with self._state_lock:
+            client = self._client
+        return getattr(client, name)
+
+    @property
+    def url(self) -> str:
+        self._ensure_started()
+        return self._manager.get_url(self.profile)
+
+    @property
+    def client(self):
+        """Expose the high-level client, preserving HindsightEmbedded's contract."""
+        self._ensure_started()
+        with self._state_lock:
+            return self._client
+
+    @property
+    def is_running(self) -> bool:
+        with self._state_lock:
+            has_live_client = not self._closed and self._client is not None
+        return has_live_client and self._manager.is_running(self.profile)
+
+    def restart_daemon_if_running(self):
+        """Stop a drifted daemon and return its detached client for async cleanup."""
+        with self._start_lock:
+            with self._state_lock:
+                if self._closed:
+                    raise RuntimeError("Cannot restart embedded Hindsight after it has been closed")
+            was_running = self._manager.is_running(self.profile)
+            if was_running:
+                self._manager.stop(self.profile)
+            with self._state_lock:
+                client = self._detach_client_locked()
+        return was_running, client
+
+    def _prepare_close(self, stop_daemon: bool):
+        with self._state_lock:
+            self._stop_daemon_on_close = self._stop_daemon_on_close or stop_daemon
+            should_stop = stop_daemon and not self._stop_daemon_call_claimed
+            if should_stop:
+                self._stop_daemon_call_claimed = True
+            if self._closed:
+                return None, should_stop
+            client = self._detach_client_locked()
+            self._closed = True
+            return client, should_stop
+
+    def close(self, stop_daemon: bool = False) -> None:
+        client, should_stop = self._prepare_close(stop_daemon)
+        if should_stop:
+            self._manager.stop(self.profile)
+        self._close_sync_client(client)
+
+    async def aclose(self, stop_daemon: bool = False) -> None:
+        """Close the HTTP client on its owning event loop without stopping the daemon."""
+        client, should_stop = await asyncio.wait_for(
+            asyncio.to_thread(self._prepare_close, stop_daemon), timeout=5.0
+        )
+        if should_stop:
+            await asyncio.to_thread(self._manager.stop, self.profile)
+        if client is None:
+            return
+        await client.aclose()
 
 
 def _load_simple_env(path) -> dict[str, str]:
@@ -114,6 +257,24 @@ def _on_disk_llm_api_key(config: dict[str, Any]) -> str:
     """The key currently persisted in the profile env file ("" when absent)."""
     with contextlib.suppress(Exception):
         return _load_simple_env(_embedded_profile_env_path(config)).get("HINDSIGHT_API_LLM_API_KEY", "") or ""
+    return ""
+
+
+def _embedded_database_url(config: dict[str, Any]) -> str:
+    """Resolve the profile's managed-database override without cross-profile leakage."""
+    explicit = config.get("HINDSIGHT_EMBED_API_DATABASE_URL") or config.get("database_url")
+    if explicit:
+        return str(explicit)
+    try:
+        scoped = get_secret("HINDSIGHT_EMBED_API_DATABASE_URL", "") or ""
+    except UnscopedSecretError:
+        scoped = ""
+    if scoped:
+        return str(scoped)
+    with contextlib.suppress(Exception):
+        return _load_simple_env(_embedded_profile_env_path(config)).get(
+            "HINDSIGHT_EMBED_API_DATABASE_URL", ""
+        ) or ""
     return ""
 
 
@@ -180,6 +341,8 @@ def _build_embedded_profile_env(config: dict[str, Any], *, llm_api_key: str | No
             base_url = ""
     if base_url:
         env_values["HINDSIGHT_API_LLM_BASE_URL"] = str(base_url)
+    if database_url := _embedded_database_url(config):
+        env_values["HINDSIGHT_EMBED_API_DATABASE_URL"] = database_url
     if (idle_timeout := config.get("idle_timeout")) is None:
         idle_timeout = os.environ.get("HINDSIGHT_IDLE_TIMEOUT")
     if idle_timeout is not None and idle_timeout != "":

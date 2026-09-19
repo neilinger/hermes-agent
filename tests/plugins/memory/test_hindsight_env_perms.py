@@ -13,7 +13,11 @@ from plugins.memory.hindsight import (
     _embedded_profile_env_path,
     _materialize_embedded_profile_env,
 )
-from plugins.memory.hindsight.embedded import _build_embedded_profile_env, _may_rewrite_profile_env
+from plugins.memory.hindsight.embedded import (
+    _build_embedded_profile_env,
+    _embedded_database_url,
+    _may_rewrite_profile_env,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -136,10 +140,43 @@ def test_api_prefixed_vault_name_resolves(monkeypatch):
     from agent import secret_scope
     import plugins.memory.hindsight.embedded as hs_embedded
 
-    token = secret_scope.set_secret_scope({"HINDSIGHT_API_LLM_API_KEY": "sk-test-live-key"})
+    token = secret_scope.set_secret_scope({"HINDSIGHT_API_LLM_API_KEY": "vault-test-value"})
     monkeypatch.delenv("HINDSIGHT_LLM_API_KEY", raising=False)
     monkeypatch.delenv("HINDSIGHT_API_LLM_API_KEY", raising=False)
     try:
-        assert hs_embedded._embedded_llm_api_key(_CONFIG) == "sk-test-live-key"
+        assert hs_embedded._embedded_llm_api_key(_CONFIG) == "vault-test-value"
     finally:
         secret_scope.reset_secret_scope(token)
+
+
+def test_database_url_precedence_and_disk_fallback(monkeypatch):
+    from agent import secret_scope
+
+    monkeypatch.delenv("HINDSIGHT_EMBED_API_DATABASE_URL", raising=False)
+    config = dict(_CONFIG, profile="database-profile")
+    profile_env = _embedded_profile_env_path(config)
+    profile_env.parent.mkdir(parents=True)
+    profile_env.write_text(
+        "HINDSIGHT_EMBED_API_DATABASE_URL=postgresql://disk.invalid/hindsight\n",
+        encoding="utf-8",
+    )
+
+    secret_scope.set_multiplex_active(True)
+    token = secret_scope.set_secret_scope(
+        {"HINDSIGHT_EMBED_API_DATABASE_URL": "postgresql://scope.invalid/hindsight"}
+    )
+    try:
+        assert _embedded_database_url(config) == "postgresql://scope.invalid/hindsight"
+        assert _embedded_database_url(
+            {**config, "database_url": "postgresql://explicit.invalid/hindsight"}
+        ) == "postgresql://explicit.invalid/hindsight"
+    finally:
+        secret_scope.reset_secret_scope(token)
+
+    scopeless = secret_scope.set_secret_scope(None)
+    try:
+        assert _embedded_database_url(config) == "postgresql://disk.invalid/hindsight"
+        assert _embedded_database_url({**config, "profile": "empty-profile"}) == ""
+    finally:
+        secret_scope.reset_secret_scope(scopeless)
+        secret_scope.set_multiplex_active(False)

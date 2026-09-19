@@ -1,28 +1,48 @@
-"""NousResearch/hermes-agent#7718 — actionable message when local_embedded
-runtime (`hindsight-all`) is missing.
+"""Actionable message when the lightweight embedded runtime is missing."""
 
-`local_embedded` imports `from hindsight import HindsightEmbedded`, provided
-only by `hindsight-all`. When it's absent the provider disables itself; the
-disable warning should point the user at the fix rather than just echoing
-`No module named 'hindsight'`.
-"""
-
+import importlib.metadata
 import sys
+from types import SimpleNamespace
 
 import plugins.memory.hindsight as hs
 from plugins.memory.hindsight import HindsightMemoryProvider, _local_runtime_hint
+from plugins.memory.hindsight.embedded import _check_local_runtime
 
 
-def test_hint_for_missing_hindsight_all():
-    hint = _local_runtime_hint("No module named 'hindsight'")
-    assert "hindsight-all" in hint
+def test_hint_for_missing_hindsight_client():
+    hint = _local_runtime_hint("No module named 'hindsight_client'")
+    assert "hindsight-client + hindsight-embed" in hint
     assert "hermes memory setup" in hint
     assert sys.executable in hint
 
 
 def test_hint_for_missing_hindsight_embed():
     hint = _local_runtime_hint("No module named 'hindsight_embed.daemon_embed_manager'")
-    assert "hindsight-all" in hint
+    assert "hindsight-client + hindsight-embed" in hint
+
+
+def test_hint_for_unsupported_hindsight_embed_version():
+    hint = _local_runtime_hint("hindsight-embed 0.8.0 is outside supported range")
+    assert "hindsight-client + hindsight-embed" in hint
+
+
+def test_runtime_probe_checks_production_symbol_and_supported_versions(monkeypatch):
+    modules = {
+        "hindsight_client": SimpleNamespace(Hindsight=object),
+        "hindsight_embed": SimpleNamespace(get_embed_manager=lambda: object()),
+    }
+    monkeypatch.setattr(
+        "plugins.memory.hindsight.embedded.importlib.import_module",
+        lambda name: modules[name],
+    )
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0.9.2")
+
+    assert _check_local_runtime() == (True, None)
+
+    modules["hindsight_embed"] = SimpleNamespace()
+    available, reason = _check_local_runtime()
+    assert available is False
+    assert "get_embed_manager" in reason
 
 
 def test_no_hint_for_unrelated_runtime_error():
@@ -37,9 +57,9 @@ def test_no_hint_for_unrelated_runtime_error():
 
 def test_unavailable_reason_surfaces_hint_for_local_embedded(monkeypatch):
     monkeypatch.setattr(hs, "_load_config", lambda: {"mode": "local_embedded"})
-    monkeypatch.setattr(hs, "_check_local_runtime", lambda: (False, "No module named 'hindsight'"))
+    monkeypatch.setattr(hs, "_check_local_runtime", lambda: (False, "No module named 'hindsight_embed'"))
     reason = HindsightMemoryProvider().unavailable_reason()
-    assert "hindsight-all" in reason
+    assert "hindsight-client + hindsight-embed" in reason
     assert reason == reason.strip()  # no leading/trailing whitespace
 
 

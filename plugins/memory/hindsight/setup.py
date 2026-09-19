@@ -14,7 +14,7 @@ from hermes_cli.secret_prompt import masked_secret_prompt
 from . import templates as _hs_templates
 from .embedded import _embedded_profile_env_path, _load_simple_env, _materialize_embedded_profile_env
 from .settings import (
-    _DEFAULT_API_URL, _DEFAULT_IDLE_TIMEOUT, _DEFAULT_LOCAL_URL, _DEFAULT_TIMEOUT, _MIN_CLIENT_VERSION,
+    _DEFAULT_API_URL, _DEFAULT_IDLE_TIMEOUT, _DEFAULT_LOCAL_URL, _DEFAULT_TIMEOUT,
     _PROVIDER_DEFAULT_MODELS,
 )
 
@@ -106,10 +106,11 @@ def run_setup(provider, hermes_home: str, config: dict) -> None:
 
     print("\n  Checking dependencies...")
     # Environment-aware install: sealed hosted venvs redirect to the durable data volume.
+    from hermes_cli.memory_dependencies import provider_dependency_plan
     from tools.lazy_deps import install_specs
 
-    deps = ["hindsight-all"] if mode == "local_embedded" else [f"hindsight-client>={_MIN_CLIENT_VERSION}"]
-    outcome = install_specs(deps, timeout=120)
+    deps, install_timeout = provider_dependency_plan("hindsight", mode=mode)
+    outcome = install_specs(deps, timeout=install_timeout)
     if outcome.ok:
         print("  ✓ Dependencies up to date")
     elif outcome.blocked:

@@ -332,7 +332,9 @@ def _command_result(
     }
 
 
-def _install_memory_provider_pip_dependencies(dependencies: List[str]) -> List[Dict[str, Any]]:
+def _install_memory_provider_pip_dependencies(
+    dependencies: List[str], *, timeout: int = 240
+) -> List[Dict[str, Any]]:
     if not dependencies:
         return []
     missing = [dep for dep in dependencies if not _dependency_importable(dep)]
@@ -345,7 +347,7 @@ def _install_memory_provider_pip_dependencies(dependencies: List[str]) -> List[D
     name = ", ".join(missing)
     try:
         from tools.lazy_deps import install_specs
-        outcome = install_specs(missing, timeout=240)
+        outcome = install_specs(missing, timeout=timeout)
     except Exception as exc:
         return [_command_result(kind="pip", name=name, status="failed", error=str(exc))]
     if outcome.blocked:
@@ -399,7 +401,9 @@ def _install_memory_provider_setup(name: str) -> Dict[str, Any]:
     if provider is None and not manifest:
         raise _unknown_provider(name)
     setup = _memory_provider_setup_manifest(name)
-    results = _install_memory_provider_pip_dependencies(setup["pip_dependencies"])
+    results = _install_memory_provider_pip_dependencies(
+        setup["pip_dependencies"], timeout=setup.get("pip_install_timeout", 240)
+    )
     results.extend(_install_memory_provider_external_dependencies(setup["external_dependencies"]))
     if not results:
         results.append(_command_result(kind="setup", name=name, status="no_declared_steps"))

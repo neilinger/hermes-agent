@@ -449,7 +449,7 @@ hermes config set memory.provider hindsight
 echo "HINDSIGHT_API_KEY=your-key" >> ~/.hermes/.env
 ```
 
-The setup wizard installs dependencies automatically and only installs what's needed for the selected mode (`hindsight-client` for cloud, `hindsight-all` for local). Requires `hindsight-client >= 0.4.22` (auto-upgraded on session start if outdated).
+The setup wizard installs only the selected mode's dependencies (`hindsight-client` for cloud/external; `hindsight-client` plus the lightweight `hindsight-embed` manager for local embedded). The local API runs out of process, so its server dependencies do not replace Hermes' own runtime packages. Hermes currently pins both Hindsight packages to `0.9.2`.
 
 **Local mode UI:** `hindsight-embed -p hermes ui start`
 

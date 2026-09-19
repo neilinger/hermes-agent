@@ -30,10 +30,27 @@ def _via_supermemory(p: Path, monkeypatch) -> dict:
 
 
 def _via_hindsight_runtime_deps(p: Path, monkeypatch) -> dict:
-    import hermes_cli.memory_setup as ms
-    monkeypatch.setattr(ms, "get_hermes_home", lambda: p.parent.parent)  # <home>/hindsight/config.json
-    deps = ms._provider_pip_dependencies("hindsight", ["hindsight-client"])
-    return {"workspace": "bom-ws" if "hindsight-all" in deps else None, "container_tag": None}
+    import hermes_cli.memory_dependencies as dependencies
+    monkeypatch.setattr(
+        dependencies,
+        "get_hermes_home",
+        lambda: p.parent.parent,
+    )  # <home>/hindsight/config.json
+    deps, _ = dependencies.provider_dependency_plan(
+        "hindsight",
+        manifest={
+            "pip_dependencies": ["hindsight-client>=0.9.2,<0.11"],
+            "mode_dependencies": {
+                "local_embedded": {
+                    "pip_dependencies": ["hindsight-embed>=0.9.2,<0.11"]
+                }
+            },
+        },
+    )
+    return {
+        "workspace": "bom-ws" if "hindsight-embed>=0.9.2,<0.11" in deps else None,
+        "container_tag": None,
+    }
 
 
 def _via_honcho_client(p: Path, monkeypatch) -> dict:

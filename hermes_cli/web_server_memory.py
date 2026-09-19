@@ -4,24 +4,20 @@
 import logging
 import json
 import os
-import re
 import shlex
 import subprocess
-import yaml
 from fastapi import HTTPException
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from hermes_cli.memory_dependencies import (
+    dependency_importable as _dependency_importable,
+    load_provider_manifest,
+    provider_dependency_plan,
+)
+
 # Same logger the code used before extraction (record parity).
 _log = logging.getLogger("hermes_cli.web_server")
-
-_MEMORY_PROVIDER_IMPORT_NAMES = {
-    "honcho-ai": "honcho",
-    "mem0ai": "mem0",
-    "hindsight-client": "hindsight_client",
-    "hindsight-all": "hindsight",
-}
-
 
 def _normalize_memory_provider_name(name: Any) -> str:
     provider = str(name or "").strip()
@@ -39,21 +35,7 @@ def _load_memory_provider(name: str):
 
 
 def _memory_provider_manifest(name: str) -> Dict[str, Any]:
-    try:
-        from plugins.memory import find_provider_dir
-
-        provider_dir = find_provider_dir(name)
-        if provider_dir is None:
-            return {}
-        manifest_path = provider_dir / "plugin.yaml"
-        if not manifest_path.exists():
-            return {}
-        with manifest_path.open(encoding="utf-8-sig") as handle:
-            manifest = yaml.safe_load(handle) or {}
-        return manifest if isinstance(manifest, dict) else {}
-    except Exception:
-        _log.debug("Failed to read memory provider manifest for %s", name, exc_info=True)
-        return {}
+    return load_provider_manifest(name)
 
 
 def _string_list(value: Any) -> List[str]:
@@ -64,6 +46,9 @@ def _string_list(value: Any) -> List[str]:
 
 def _memory_provider_setup_manifest(name: str) -> Dict[str, Any]:
     manifest = _memory_provider_manifest(name)
+    pip_dependencies, install_timeout = provider_dependency_plan(
+        name, manifest=manifest
+    )
     external_dependencies: List[Dict[str, str]] = []
     for raw in manifest.get("external_dependencies") or []:
         if not isinstance(raw, dict):
@@ -72,7 +57,8 @@ def _memory_provider_setup_manifest(name: str) -> Dict[str, Any]:
         if any(dep.values()):
             external_dependencies.append(dep)
     return {
-        "pip_dependencies": _string_list(manifest.get("pip_dependencies")),
+        "pip_dependencies": pip_dependencies,
+        "pip_install_timeout": install_timeout,
         "external_dependencies": external_dependencies,
         "required_env": _string_list(manifest.get("requires_env")),
     }
@@ -82,23 +68,6 @@ def _memory_provider_setup_info(name: str) -> Dict[str, Any]:
     setup = _memory_provider_setup_manifest(name)
     setup["dependencies_installed"] = _memory_provider_dependencies_installed(setup)
     return setup
-
-
-def _memory_provider_dependency_package(dep: str) -> str:
-    return re.split(r"[\[<>=!~;]", dep, maxsplit=1)[0].strip()
-
-
-def _memory_provider_import_name(dep: str) -> str:
-    package = _memory_provider_dependency_package(dep)
-    return _MEMORY_PROVIDER_IMPORT_NAMES.get(package, package.replace("-", "_"))
-
-
-def _dependency_importable(dep: str) -> bool:
-    import_name = _memory_provider_import_name(dep)
-    try:
-        return bool(import_name) and __import__(import_name) is not None
-    except ImportError:
-        return False
 
 
 def _memory_provider_setup_env() -> Dict[str, str]:

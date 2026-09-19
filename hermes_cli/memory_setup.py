@@ -3,43 +3,18 @@
 from __future__ import annotations
 
 import os
-import re
 import sys
 import shlex
 
 from hermes_constants import get_hermes_home
+from hermes_cli.memory_dependencies import (
+    dependency_importable,
+    load_provider_manifest,
+    provider_dependency_plan as _provider_dependency_plan,
+)
 from hermes_cli.secret_prompt import masked_secret_prompt
 
 _CANCELLED = -1
-
-# pip name → import name mapping for packages where they differ
-_IMPORT_NAMES = {
-    "honcho-ai": "honcho",
-    "mem0ai": "mem0",
-    "hindsight-client": "hindsight_client",
-    "hindsight-all": "hindsight"}
-
-
-def _provider_pip_dependencies(provider_name: str, declared: list) -> list:
-    """Return the pip deps a provider actually needs on THIS install.
-
-    ``plugin.yaml`` declares the baseline bridge packages; some providers add mode-dependent extras
-    at setup time that the manifest can't express.
-
-    Hindsight's ``local_embedded`` mode installs ``hindsight-all`` (daemon + embedder + client) during
-    ``hermes memory setup`` — if the update-time refresh only reinstalled the declared ``hindsight-client``,
-    the embedded daemon would stay broken after a venv rebuild stripped ``hindsight-embed`` (#70636).
-    """
-    deps = list(declared or [])
-    if provider_name == "hindsight":
-        from utils import read_json_or_empty  # BOM-tolerant; {} on missing/corrupt
-
-        cfg = read_json_or_empty(get_hermes_home() / "hindsight" / "config.json")
-        # "local" is a legacy alias for "local_embedded"
-        if cfg.get("mode", "") in {"local", "local_embedded"}:
-            deps.append("hindsight-all")
-    return deps
-
 
 def _curses_select(
     title: str, items: list[tuple[str, str]], default: int = 0, *, cancel_returns: int | None = None
@@ -91,37 +66,21 @@ def _install_dependencies(provider_name: str, *, force: bool = False) -> None:
     rebuild/sync removed or downgraded its bridge packages (#53272, #70636).
     """
     import subprocess
-    from plugins.memory import find_provider_dir
-
-    plugin_dir = find_provider_dir(provider_name)
-    if not plugin_dir:
-        return
-    yaml_path = plugin_dir / "plugin.yaml"
-    if not yaml_path.exists():
-        return
-    try:
-        import yaml
-        with open(yaml_path, encoding="utf-8") as f:
-            meta = yaml.safe_load(f) or {}
-    except Exception:
+    meta = load_provider_manifest(provider_name)
+    if not meta:
         return
 
-    pip_deps = _provider_pip_dependencies(provider_name, meta.get("pip_dependencies", []))
+    pip_deps, install_timeout = _provider_dependency_plan(
+        provider_name, manifest=meta
+    )
     if not pip_deps:
         return
 
-    missing = []
-    for dep in pip_deps:
-        if force:
-            missing.append(dep)
-            continue
-        dep_name = re.match(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*", dep)
-        base = dep_name.group(0) if dep_name else dep
-        import_name = _IMPORT_NAMES.get(base, base.replace("-", "_").split("[")[0])
-        try:
-            __import__(import_name)
-        except ImportError:
-            missing.append(dep)
+    missing = [
+        dependency
+        for dependency in pip_deps
+        if force or not dependency_importable(dependency)
+    ]
     if not missing:
         return
 
@@ -133,7 +92,7 @@ def _install_dependencies(provider_name: str, *, force: bool = False) -> None:
 
     manual_cmd = f"uv pip install {' '.join(missing)}"
     try:
-        outcome = install_specs(missing, timeout=120)
+        outcome = install_specs(missing, timeout=install_timeout)
         if outcome.ok:
             print(f"  ✓ Installed {', '.join(missing)}")
         elif outcome.blocked:

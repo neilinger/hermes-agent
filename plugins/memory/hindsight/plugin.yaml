@@ -2,7 +2,16 @@ name: hindsight
 version: 1.0.0
 description: "Hindsight — long-term memory with knowledge graph, entity resolution, and multi-strategy retrieval."
 pip_dependencies:
-  - "hindsight-client>=0.6.1"
+  - "hindsight-client>=0.9.2,<0.11"
+mode_dependencies:
+  local:
+    pip_dependencies:
+      - "hindsight-embed>=0.9.2,<0.11"
+    install_timeout: 600
+  local_embedded:
+    pip_dependencies:
+      - "hindsight-embed>=0.9.2,<0.11"
+    install_timeout: 600
 requires_env: []
 hooks:
   - on_session_end

@@ -5,6 +5,7 @@ prefetch (auto_recall, preamble, query truncation), sync_turn (auto_retain,
 turn counting, tags), and schema completeness.
 """
 
+import asyncio
 import importlib.util
 import json
 import os
@@ -32,10 +33,12 @@ from plugins.memory.hindsight import (
     _build_embedded_profile_env,
     _normalize_observation_scopes,
     _normalize_retain_tags,
+    _repair_deleted_working_directory,
     _resolve_bank_id_template,
     _WRITER_SENTINEL,
 )
-from plugins.memory.hindsight.settings import _sanitize_bank_segment
+from plugins.memory.hindsight.embedded import _ManagedEmbeddedHindsight
+from plugins.memory.hindsight.settings import _CLIENT_RUNTIME_SPEC, _sanitize_bank_segment
 
 
 # ---------------------------------------------------------------------------
@@ -50,6 +53,7 @@ def _clean_env(tmp_path, monkeypatch):
         "HINDSIGHT_API_KEY", "HINDSIGHT_API_URL", "HINDSIGHT_BANK_ID",
         "HINDSIGHT_BUDGET", "HINDSIGHT_MODE", "HINDSIGHT_TIMEOUT",
         "HINDSIGHT_IDLE_TIMEOUT", "HINDSIGHT_LLM_API_KEY",
+        "HINDSIGHT_EMBED_API_DATABASE_URL",
         "HINDSIGHT_RETAIN_TAGS", "HINDSIGHT_RETAIN_OBSERVATION_SCOPES",
         "HINDSIGHT_RETAIN_SOURCE",
         "HINDSIGHT_RETAIN_USER_PREFIX", "HINDSIGHT_RETAIN_ASSISTANT_PREFIX",
@@ -371,15 +375,302 @@ class TestConfig:
 
         assert env["HINDSIGHT_EMBED_DAEMON_IDLE_TIMEOUT"] == "0"
 
+    def test_deleted_cwd_is_repaired_before_embedded_daemon_start(self, tmp_path, monkeypatch):
+        original_cwd = Path.cwd()
+        deleted_cwd = tmp_path / "deleted-cwd"
+        stable_cwd = tmp_path / "stable-cwd"
+        deleted_cwd.mkdir()
+        stable_cwd.mkdir()
+        try:
+            os.chdir(deleted_cwd)
+            deleted_cwd.rmdir()
+            monkeypatch.setattr("plugins.memory.hindsight.get_hermes_home", lambda: stable_cwd)
+            _repair_deleted_working_directory()
+            assert Path.cwd() == stable_cwd
+        finally:
+            os.chdir(original_cwd)
 
-    def test_get_client_passes_idle_timeout_to_hindsight_embedded(self, monkeypatch):
-        captured = {}
+    def test_daemon_worker_repairs_deleted_cwd_before_start(self, tmp_path, monkeypatch):
+        original_cwd = Path.cwd()
+        deleted_cwd = tmp_path / "worker-deleted-cwd"
+        stable_cwd = tmp_path / "worker-stable-cwd"
+        deleted_cwd.mkdir()
+        stable_cwd.mkdir()
+        observed = []
 
-        class FakeHindsightEmbedded:
+        class FakeManaged:
+            def _ensure_started(self):
+                observed.append(Path.cwd())
+
+        embed_package = ModuleType("hindsight_embed")
+        embed_package.__path__ = []
+        daemon_module = ModuleType("hindsight_embed.daemon_embed_manager")
+        setattr(daemon_module, "console", None)
+        monkeypatch.setitem(sys.modules, "hindsight_embed", embed_package)
+        monkeypatch.setitem(sys.modules, "hindsight_embed.daemon_embed_manager", daemon_module)
+        monkeypatch.setattr("plugins.memory.hindsight.get_hermes_home", lambda: stable_cwd)
+        monkeypatch.setattr("plugins.memory.hindsight._load_simple_env", lambda path: {})
+        monkeypatch.setattr("plugins.memory.hindsight._build_embedded_profile_env", lambda cfg: {})
+
+        provider = HindsightMemoryProvider()
+        provider._config = {"profile": "worker"}
+        provider._idle_timeout = 300
+        provider._llm_base_url = ""
+        provider._get_client = lambda: FakeManaged()
+        try:
+            os.chdir(deleted_cwd)
+            deleted_cwd.rmdir()
+            provider._daemon_start_worker()
+        finally:
+            os.chdir(original_cwd)
+
+        assert observed == [stable_cwd]
+        assert "Daemon started successfully" in (
+            stable_cwd / "logs" / "hindsight-embed.log"
+        ).read_text(encoding="utf-8")
+
+    def test_daemon_worker_compares_same_resolved_idle_timeout_it_starts(
+        self, tmp_path, monkeypatch
+    ):
+        expected_env = {"HINDSIGHT_EMBED_DAEMON_IDLE_TIMEOUT": "300"}
+        built_configs = []
+
+        class FakeManaged:
+            def _ensure_started(self):
+                return None
+
+        def build_env(config):
+            built_configs.append(dict(config))
+            return (
+                expected_env
+                if config.get("idle_timeout") == 300
+                else {"unexpected": "missing resolved timeout"}
+            )
+
+        embed_package = ModuleType("hindsight_embed")
+        embed_package.__path__ = []
+        daemon_module = ModuleType("hindsight_embed.daemon_embed_manager")
+        setattr(daemon_module, "console", None)
+        monkeypatch.setitem(sys.modules, "hindsight_embed", embed_package)
+        monkeypatch.setitem(sys.modules, "hindsight_embed.daemon_embed_manager", daemon_module)
+        monkeypatch.setattr("plugins.memory.hindsight.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr("plugins.memory.hindsight._load_simple_env", lambda path: expected_env)
+        monkeypatch.setattr("plugins.memory.hindsight._build_embedded_profile_env", build_env)
+
+        provider = HindsightMemoryProvider()
+        provider._config = {"profile": "worker"}
+        provider._idle_timeout = 300
+        provider._llm_base_url = ""
+        provider._get_client = lambda: FakeManaged()
+
+        provider._daemon_start_worker()
+
+        assert built_configs and built_configs[0]["idle_timeout"] == 300
+
+    def test_embedded_profile_env_propagates_scoped_database_url(self, monkeypatch):
+        database_url = "postgresql://memory-db.invalid:5432/hindsight"
+        monkeypatch.setattr(
+            "plugins.memory.hindsight.embedded.get_secret",
+            lambda key, default="": database_url if key == "HINDSIGHT_EMBED_API_DATABASE_URL" else default,
+        )
+
+        env = _build_embedded_profile_env({
+            "llm_provider": "openai",
+            "llm_api_key": "test-key",  # pragma: allowlist secret
+            "llm_model": "gpt-4o-mini",
+        })
+
+        assert env["HINDSIGHT_EMBED_API_DATABASE_URL"] == database_url
+
+    def test_embedded_database_url_isolated_across_profile_scopes(self):
+        from agent import secret_scope
+
+        secret_scope.set_multiplex_active(True)
+        values = []
+        try:
+            for name, database_url in (
+                ("profile-a", "postgresql://db-a.invalid/hindsight"),
+                ("profile-b", "postgresql://db-b.invalid/hindsight"),
+                ("profile-a", "postgresql://db-a.invalid/hindsight"),
+            ):
+                token = secret_scope.set_secret_scope(
+                    {"HINDSIGHT_EMBED_API_DATABASE_URL": database_url}
+                )
+                try:
+                    env = _build_embedded_profile_env(
+                        {"profile": name, "llm_provider": "openai"}
+                    )
+                    values.append(env["HINDSIGHT_EMBED_API_DATABASE_URL"])
+                finally:
+                    secret_scope.reset_secret_scope(token)
+        finally:
+            secret_scope.set_multiplex_active(False)
+
+        assert values == [
+            "postgresql://db-a.invalid/hindsight",
+            "postgresql://db-b.invalid/hindsight",
+            "postgresql://db-a.invalid/hindsight",
+        ]
+
+
+class TestManagedEmbeddedHindsight:
+    @staticmethod
+    def _make(monkeypatch, manager):
+        created = []
+
+        class FakeHindsight:
             def __init__(self, **kwargs):
-                captured.update(kwargs)
+                self.kwargs = kwargs
+                self.closed = False
+                created.append(self)
 
-        monkeypatch.setitem(sys.modules, "hindsight", SimpleNamespace(HindsightEmbedded=FakeHindsightEmbedded))
+            def close(self):
+                self.closed = True
+
+            async def aclose(self):
+                self.closed = True
+
+        monkeypatch.setitem(
+            sys.modules, "hindsight_embed",
+            SimpleNamespace(get_embed_manager=lambda: manager),
+        )
+        monkeypatch.setitem(
+            sys.modules, "hindsight_client",
+            SimpleNamespace(Hindsight=FakeHindsight),
+        )
+        return _ManagedEmbeddedHindsight(profile="test", daemon_config={}), created
+
+    def test_ensure_running_failure_does_not_create_client(self, monkeypatch):
+        manager = MagicMock()
+        manager.ensure_running.return_value = False
+        wrapper, created = self._make(monkeypatch, manager)
+
+        with pytest.raises(RuntimeError, match="Failed to start daemon"):
+            wrapper._ensure_started()
+
+        assert created == []
+
+    def test_async_close_does_not_wait_for_cold_start_lock(self, monkeypatch):
+        entered = threading.Event()
+        release = threading.Event()
+        manager = MagicMock()
+        manager.get_url.return_value = "http://127.0.0.1:9177"
+
+        def blocking_start(*args):
+            entered.set()
+            assert release.wait(timeout=5)
+            return True
+
+        manager.ensure_running.side_effect = blocking_start
+        wrapper, created = self._make(monkeypatch, manager)
+        errors = []
+
+        def start():
+            try:
+                wrapper._ensure_started()
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=start)
+        thread.start()
+        assert entered.wait(timeout=2)
+        asyncio.run(asyncio.wait_for(wrapper.aclose(), timeout=1))
+        assert thread.is_alive(), "shutdown should not wait for the cold daemon start"
+        release.set()
+        thread.join(timeout=2)
+
+        assert not thread.is_alive()
+        assert isinstance(errors[0], RuntimeError)
+        assert created[0].closed is True
+
+    def test_close_during_start_stops_daemon_after_start_wins_race(self, monkeypatch):
+        entered = threading.Event()
+        release = threading.Event()
+        manager = MagicMock()
+        manager.get_url.return_value = "http://127.0.0.1:9177"
+
+        def blocking_start(*args):
+            entered.set()
+            assert release.wait(timeout=5)
+            return True
+
+        manager.ensure_running.side_effect = blocking_start
+        wrapper, _ = self._make(monkeypatch, manager)
+        errors = []
+
+        def start():
+            try:
+                wrapper._ensure_started()
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=start)
+        thread.start()
+        assert entered.wait(timeout=2)
+        asyncio.run(asyncio.wait_for(wrapper.aclose(stop_daemon=True), timeout=1))
+        assert manager.stop.call_count == 1
+        release.set()
+        thread.join(timeout=2)
+
+        assert not thread.is_alive()
+        assert manager.stop.call_count == 2
+        assert isinstance(errors[0], RuntimeError)
+
+    def test_restart_detaches_client_for_async_cleanup(self, monkeypatch):
+        manager = MagicMock()
+        manager.ensure_running.return_value = True
+        manager.get_url.return_value = "http://127.0.0.1:9177"
+        manager.is_running.return_value = True
+        wrapper, created = self._make(monkeypatch, manager)
+        wrapper._ensure_started()
+
+        restarted, stale = wrapper.restart_daemon_if_running()
+
+        assert restarted is True
+        assert stale is created[0]
+        assert stale is not None
+        assert stale.closed is False
+        asyncio.run(stale.aclose())
+        assert stale.closed is True
+        manager.stop.assert_called_once_with("test")
+
+    def test_repeated_close_and_use_after_close(self, monkeypatch):
+        manager = MagicMock()
+        manager.ensure_running.return_value = True
+        manager.get_url.return_value = "http://127.0.0.1:9177"
+        wrapper, created = self._make(monkeypatch, manager)
+        wrapper._ensure_started()
+
+        asyncio.run(wrapper.aclose(stop_daemon=True))
+        asyncio.run(wrapper.aclose(stop_daemon=True))
+
+        assert created[0].closed is True
+        manager.stop.assert_called_once_with("test")
+        with pytest.raises(RuntimeError, match="after it has been closed"):
+            wrapper._ensure_started()
+
+
+    def test_get_client_uses_embed_manager_without_importing_hindsight_all(self, monkeypatch):
+        manager = MagicMock()
+        manager.ensure_running.return_value = True
+        manager.get_url.return_value = "http://127.0.0.1:9177"
+        manager.is_running.return_value = True
+        created = []
+
+        class FakeHindsight:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                created.append(self)
+
+        monkeypatch.setitem(
+            sys.modules, "hindsight_embed",
+            SimpleNamespace(get_embed_manager=lambda: manager),
+        )
+        monkeypatch.setitem(
+            sys.modules, "hindsight_client",
+            SimpleNamespace(Hindsight=FakeHindsight),
+        )
+        monkeypatch.delitem(sys.modules, "hindsight", raising=False)
         monkeypatch.setattr("plugins.memory.hindsight._check_local_runtime", lambda: (True, ""))
 
         p = HindsightMemoryProvider()
@@ -393,13 +684,138 @@ class TestConfig:
         }
         p._llm_base_url = "http://localhost:8060/v1"
 
-        p._get_client()
+        client = p._get_client()
+        client._ensure_started()
 
-        assert captured["idle_timeout"] == 0
-        assert captured["llm_provider"] == "openai"
+        manager.ensure_running.assert_called_once_with(
+            {
+                "HINDSIGHT_API_LLM_PROVIDER": "openai",
+                "HINDSIGHT_API_LLM_API_KEY": "test-key",  # pragma: allowlist secret
+                "HINDSIGHT_API_LLM_MODEL": "test-model",
+                "HINDSIGHT_API_LOG_LEVEL": "info",
+                "HINDSIGHT_EMBED_DAEMON_IDLE_TIMEOUT": "0",
+                "HINDSIGHT_API_LLM_BASE_URL": "http://localhost:8060/v1",
+            },
+            "hermes",
+        )
+        assert created[0].kwargs == {"base_url": "http://127.0.0.1:9177"}
+        assert client.url == "http://127.0.0.1:9177"
+        assert client.client is created[0]
+        manager.is_running.assert_not_called()
+
+
+class TestProviderClientLifecycle:
+    def test_concurrent_get_client_creates_one_cached_client(self, monkeypatch):
+        provider = HindsightMemoryProvider()
+        entered = threading.Event()
+        second_entered = threading.Event()
+        release = threading.Event()
+        created = []
+        create_lock = threading.Lock()
+
+        def create_client():
+            client = MagicMock()
+            with create_lock:
+                created.append(client)
+                if len(created) == 1:
+                    entered.set()
+                else:
+                    second_entered.set()
+            assert release.wait(timeout=2)
+            return client
+
+        monkeypatch.setattr(provider, "_new_cloud_client", create_client)
+        results = []
+        first = threading.Thread(target=lambda: results.append(provider._get_client()))
+        second = threading.Thread(target=lambda: results.append(provider._get_client()))
+
+        first.start()
+        assert entered.wait(timeout=1)
+        second.start()
+        second_entered.wait(timeout=0.25)
+        release.set()
+        first.join(timeout=2)
+        second.join(timeout=2)
+
+        assert not first.is_alive() and not second.is_alive()
+        assert len(created) == 1
+        assert results == [created[0], created[0]]
+
+    def test_shutdown_wins_over_embedded_reconnect(self, monkeypatch):
+        provider = HindsightMemoryProvider()
+        provider._mode = "local_embedded"
+        started = threading.Event()
+        release = threading.Event()
+        first_client = _make_mock_client()
+
+        async def fail_after_shutdown(**kwargs):
+            started.set()
+            await asyncio.to_thread(release.wait, 2)
+            raise RuntimeError("Cannot connect to host 127.0.0.1:8888")
+
+        first_client.arecall.side_effect = fail_after_shutdown
+        provider._client = first_client
+        replacements = []
+
+        def create_replacement():
+            replacements.append(_make_mock_client())
+            return replacements[-1]
+
+        monkeypatch.setattr(provider, "_new_embedded_client", create_replacement)
+        errors = []
+
+        def run_operation():
+            try:
+                provider._run_hindsight_operation(
+                    lambda client: client.arecall(bank_id="bank", query="query")
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=run_operation)
+        thread.start()
+        assert started.wait(timeout=2)
+        provider.shutdown()
+        release.set()
+        thread.join(timeout=3)
+
+        assert not thread.is_alive()
+        assert errors
+        assert provider._shutting_down.is_set()
+        assert provider._client is None
+        assert replacements == []
+        first_client.aclose.assert_awaited_once()
 
 
 class TestPostSetup:
+    def test_local_embedded_setup_installs_lightweight_runtime_with_extended_timeout(
+        self, tmp_path, monkeypatch
+    ):
+        import tools.lazy_deps as lazy_deps_mod
+
+        selections = iter([1, 0])
+        monkeypatch.setattr(
+            "hermes_cli.memory_setup._curses_select",
+            lambda *args, **kwargs: next(selections),
+        )
+        monkeypatch.setattr("builtins.input", lambda prompt="": "")
+        monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+        monkeypatch.setattr("getpass.getpass", lambda prompt="": "test-key")
+        monkeypatch.setattr("hermes_cli.config.save_config", lambda cfg: None)
+        calls = []
+
+        def fake_install_specs(specs, timeout=120):
+            calls.append((list(specs), timeout))
+            return lazy_deps_mod.InstallSpecsResult(ok=True)
+
+        monkeypatch.setattr(lazy_deps_mod, "install_specs", fake_install_specs)
+
+        HindsightMemoryProvider().post_setup(str(tmp_path), {"memory": {}})
+
+        assert calls == [
+            (["hindsight-client>=0.9.2,<0.11", "hindsight-embed>=0.9.2,<0.11"], 600)
+        ]
+
     def test_setup_cancel_at_mode_picker_writes_nothing(self, tmp_path, monkeypatch):
         hermes_home = tmp_path / "hermes-home"
         user_home = tmp_path / "user-home"
@@ -557,11 +973,9 @@ class TestToolHandlers:
         second_client.arecall.return_value = SimpleNamespace(
             results=[SimpleNamespace(text="Recovered memory")]
         )
-        clients = iter([first_client, second_client])
-
         provider._mode = "local_embedded"
         provider._client = first_client
-        monkeypatch.setattr(provider, "_get_client", lambda: next(clients))
+        monkeypatch.setattr(provider, "_new_embedded_client", lambda: second_client)
 
         result = json.loads(provider.handle_tool_call(
             "hindsight_recall", {"query": "test"}
@@ -570,6 +984,7 @@ class TestToolHandlers:
         assert result["result"] == "1. Recovered memory"
         assert provider._client is second_client
         first_client.arecall.assert_called_once()
+        first_client.aclose.assert_awaited_once()
         second_client.arecall.assert_called_once()
 
 
@@ -1127,6 +1542,40 @@ class TestShutdownRace:
         assert client.aretain_batch.call_count == 2
         assert provider._retain_queue.empty()
 
+    def test_late_enqueue_cannot_restart_writer_after_shutdown(self, provider, monkeypatch):
+        entered = threading.Event()
+        release = threading.Event()
+        original_enqueue = provider._enqueue_retain
+        replacements = []
+
+        def delayed_enqueue(job):
+            entered.set()
+            assert release.wait(timeout=3)
+            return original_enqueue(job)
+
+        def create_replacement():
+            replacements.append(_make_mock_client())
+            return replacements[-1]
+
+        provider._mode = "local_embedded"
+        monkeypatch.setattr(provider, "_resolve_retain_target", lambda document_id: (document_id, None))
+        monkeypatch.setattr(provider, "_enqueue_retain", delayed_enqueue)
+        monkeypatch.setattr(provider, "_new_embedded_client", create_replacement)
+        thread = threading.Thread(target=lambda: provider.sync_turn("a", "b"))
+
+        thread.start()
+        assert entered.wait(timeout=2)
+        provider.shutdown()
+        release.set()
+        thread.join(timeout=3)
+
+        assert not thread.is_alive()
+        assert provider._shutting_down.is_set()
+        assert provider._writer_thread is None
+        assert provider._client is None
+        assert replacements == []
+        assert provider._retain_queue.unfinished_tasks == 0
+
 
 # ---------------------------------------------------------------------------
 # on_session_switch — flush + prefetch reset behavior
@@ -1542,19 +1991,15 @@ class TestSharedEventLoopLifecycle:
 
 class TestShutdown:
     def test_local_embedded_shutdown_closes_inner_async_client_on_shared_loop(self, provider):
-        inner_client = _make_mock_client()
         embedded = MagicMock()
-        embedded._client = inner_client
-        embedded.close = MagicMock()
+        embedded.aclose = AsyncMock()
 
         provider._mode = "local_embedded"
         provider._client = embedded
 
         provider.shutdown()
 
-        inner_client.aclose.assert_awaited_once()
-        embedded.close.assert_called_once()
-        assert embedded._client is None
+        embedded.aclose.assert_awaited_once()
         assert provider._client is None
 
 
@@ -1637,10 +2082,15 @@ class TestClientAutoUpgradeRoutesThroughLazyDeps:
     hosted venvs) — never a direct `uv pip install --python sys.executable`
     subprocess, which fails with EROFS/EACCES on immutable images (NS-605)."""
 
-    def _init_with_outdated_client(self, tmp_path, monkeypatch, outcome):
+    def _init_with_outdated_client(
+        self, tmp_path, monkeypatch, outcome, *, installed_version="0.0.1"
+    ):
         import importlib.metadata as md
+        import plugins.memory.hindsight as hindsight_mod
         import subprocess as subprocess_mod
         import tools.lazy_deps as lazy_deps_mod
+
+        getattr(hindsight_mod, "_client_upgrade_failures").clear()
 
         config_path = tmp_path / "hindsight" / "config.json"
         config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1650,7 +2100,7 @@ class TestClientAutoUpgradeRoutesThroughLazyDeps:
         )
 
         # Simulate an installed-but-outdated client.
-        monkeypatch.setattr(md, "version", lambda name: "0.0.1")
+        monkeypatch.setattr(md, "version", lambda name: installed_version)
 
         calls = []
         monkeypatch.setattr(
@@ -1668,13 +2118,107 @@ class TestClientAutoUpgradeRoutesThroughLazyDeps:
         return calls
 
     def test_upgrade_uses_install_specs_not_subprocess(self, tmp_path, monkeypatch):
-        from plugins.memory.hindsight import _MIN_CLIENT_VERSION
         from tools.lazy_deps import InstallSpecsResult
 
         calls = self._init_with_outdated_client(
             tmp_path, monkeypatch, InstallSpecsResult(ok=True)
         )
-        assert calls == [(f"hindsight-client>={_MIN_CLIENT_VERSION}",)]
+        assert calls == [(_CLIENT_RUNTIME_SPEC,)]
+
+    def test_upgrade_repairs_client_above_supported_range(self, tmp_path, monkeypatch):
+        from tools.lazy_deps import InstallSpecsResult
+
+        calls = self._init_with_outdated_client(
+            tmp_path,
+            monkeypatch,
+            InstallSpecsResult(ok=True),
+            installed_version="0.11.0",
+        )
+
+        assert calls == [(_CLIENT_RUNTIME_SPEC,)]
+
+    def test_concurrent_upgrade_rechecks_version_and_installs_once(self, monkeypatch):
+        import importlib.metadata as md
+        import plugins.memory.hindsight as hindsight_mod
+        import tools.lazy_deps as lazy_deps_mod
+
+        getattr(hindsight_mod, "_client_upgrade_failures").clear()
+        initial_reads = threading.Barrier(2)
+        version_reads = 0
+        installed_version = ["0.0.1"]
+        version_lock = threading.Lock()
+        install_calls = []
+
+        def fake_version(name):
+            nonlocal version_reads
+            assert name == "hindsight-client"
+            with version_lock:
+                version_reads += 1
+                read_number = version_reads
+            if read_number <= 2:
+                initial_reads.wait(timeout=2)
+                return "0.0.1"
+            return installed_version[0]
+
+        def fake_install_specs(specs, **kwargs):
+            install_calls.append(tuple(specs))
+            installed_version[0] = "0.9.2"
+            return lazy_deps_mod.InstallSpecsResult(ok=True)
+
+        monkeypatch.setattr(md, "version", fake_version)
+        monkeypatch.setattr(lazy_deps_mod, "install_specs", fake_install_specs)
+
+        threads = [
+            threading.Thread(target=hindsight_mod._maybe_upgrade_client)
+            for _ in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=2)
+
+        assert all(not thread.is_alive() for thread in threads)
+        assert install_calls == [(_CLIENT_RUNTIME_SPEC,)]
+
+    def test_concurrent_failed_upgrade_shares_failure_cooldown(self, monkeypatch):
+        import importlib.metadata as md
+        import plugins.memory.hindsight as hindsight_mod
+        import tools.lazy_deps as lazy_deps_mod
+
+        getattr(hindsight_mod, "_client_upgrade_failures").clear()
+        initial_reads = threading.Barrier(2)
+        version_reads = 0
+        version_lock = threading.Lock()
+        install_calls = []
+
+        def fake_version(name):
+            nonlocal version_reads
+            assert name == "hindsight-client"
+            with version_lock:
+                version_reads += 1
+                read_number = version_reads
+            if read_number <= 2:
+                initial_reads.wait(timeout=2)
+            return "0.0.1"
+
+        def fake_install_specs(specs, **kwargs):
+            install_calls.append(tuple(specs))
+            return lazy_deps_mod.InstallSpecsResult(ok=False, stderr="offline")
+
+        monkeypatch.setattr(md, "version", fake_version)
+        monkeypatch.setattr(lazy_deps_mod, "install_specs", fake_install_specs)
+
+        threads = [
+            threading.Thread(target=hindsight_mod._maybe_upgrade_client)
+            for _ in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=2)
+
+        assert all(not thread.is_alive() for thread in threads)
+        assert install_calls == [(_CLIENT_RUNTIME_SPEC,)]
 
     def test_blocked_upgrade_is_nonfatal_and_surfaces_reason(
         self, tmp_path, monkeypatch, caplog
@@ -1708,16 +2252,16 @@ class TestMultiplexBackgroundScope:
 
         created = []
 
-        class FakeHindsightEmbedded:
-            def __init__(self, **kwargs):
-                created.append(kwargs["llm_api_key"])
-                self._manager = SimpleNamespace(is_running=lambda profile: False, stop=lambda profile: None)
+        class FakeManagedEmbedded:
+            def __init__(self, *, profile, daemon_config):
+                created.append(daemon_config["HINDSIGHT_API_LLM_API_KEY"])
                 self._ensure_started = lambda: None
+                self.restart_daemon_if_running = lambda: (False, None)
 
         dem = SimpleNamespace(console=None)
-        monkeypatch.setitem(sys.modules, "hindsight", SimpleNamespace(HindsightEmbedded=FakeHindsightEmbedded))
         monkeypatch.setitem(sys.modules, "hindsight_embed", SimpleNamespace(daemon_embed_manager=dem))
         monkeypatch.setitem(sys.modules, "hindsight_embed.daemon_embed_manager", dem)
+        monkeypatch.setattr("plugins.memory.hindsight._ManagedEmbeddedHindsight", FakeManagedEmbedded)
         monkeypatch.setattr("plugins.memory.hindsight._check_local_runtime", lambda: (True, ""))
 
         home = tmp_path / "profiles" / "p1"
@@ -1763,7 +2307,7 @@ def test_append_mode_trims_retained_turns_without_dropping_any(provider, monkeyp
     session no longer pins every turn) while every turn is still shipped exactly once."""
     provider._auto_retain = True
     provider._retain_every_n_turns = 3
-    monkeypatch.setattr(provider, "_ensure_writer", lambda: None)
+    monkeypatch.setattr(provider, "_ensure_writer", lambda: True)
     monkeypatch.setattr(provider, "_register_atexit", lambda: None)
     monkeypatch.setattr(provider, "_resolve_retain_target", lambda doc: ("doc", "append"))
     shipped: list[str] = []

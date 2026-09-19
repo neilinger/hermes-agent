@@ -33,14 +33,15 @@ from tools.registry import tool_error
 from utils import read_json_or_empty
 
 from .embedded import (
-    _RETRIABLE_CONNECTION_MARKERS, _build_embedded_profile_env,
-    _check_local_runtime, _embedded_llm_api_key, _embedded_profile_env_path,
+    _ManagedEmbeddedHindsight, _RETRIABLE_CONNECTION_MARKERS, _build_embedded_profile_env,
+    _check_local_runtime, _embedded_profile_env_path,
     _export_port_health_grace_timeout, _load_simple_env, _local_runtime_hint, _materialize_embedded_profile_env,
     _may_rewrite_profile_env,
 )
 from .settings import (
-    _DEFAULT_API_URL, _DEFAULT_IDLE_TIMEOUT, _DEFAULT_LOCAL_URL, _DEFAULT_RETAIN_SOURCE,
-    _DEFAULT_TIMEOUT, _HINDSIGHT_GLYPH, _MIN_CLIENT_VERSION, _MIN_VERSION_FOR_UPDATE_MODE_APPEND,
+    _CLIENT_RUNTIME_SPEC, _DEFAULT_API_URL, _DEFAULT_IDLE_TIMEOUT, _DEFAULT_LOCAL_URL,
+    _DEFAULT_RETAIN_SOURCE, _DEFAULT_TIMEOUT, _HINDSIGHT_GLYPH, _HINDSIGHT_RUNTIME_RANGE,
+    _MIN_VERSION_FOR_UPDATE_MODE_APPEND,
     _PROVIDER_DEFAULT_MODELS, _VALID_BUDGETS, _daemon_llm_provider,
     _normalize_observation_scopes, _normalize_retain_tags, _parse_int_setting,
     _resolve_bank_id_template,
@@ -50,6 +51,9 @@ logger = logging.getLogger(__name__)
 
 _LOCAL_MODES = {"local", "local_embedded"}
 _RETAIN_CONTEXT_DEFAULT = "conversation between Hermes Agent and the User"
+_client_upgrade_lock = threading.Lock()
+_CLIENT_UPGRADE_FAILURE_RETRY_SECONDS = 60.0
+_client_upgrade_failures: Dict[str, float] = {}
 
 
 def _ensure_client_dependency() -> None:
@@ -96,21 +100,55 @@ def _maybe_upgrade_client() -> None:
     installer (sealed hosted venvs redirect to the durable target)."""
     try:
         from importlib.metadata import version as pkg_version
+        from packaging.specifiers import SpecifierSet
         from packaging.version import Version
+        supported = SpecifierSet(_HINDSIGHT_RUNTIME_RANGE)
         installed = pkg_version("hindsight-client")
-        if Version(installed) < Version(_MIN_CLIENT_VERSION):
-            logger.warning("hindsight-client %s is outdated (need >=%s), attempting upgrade...",
-                           installed, _MIN_CLIENT_VERSION)
-            from tools.lazy_deps import install_specs
-            outcome = install_specs([f"hindsight-client>={_MIN_CLIENT_VERSION}"], timeout=120)
-            if outcome.ok:
-                logger.info("hindsight-client upgraded to >=%s", _MIN_CLIENT_VERSION)
-            elif outcome.blocked:
-                logger.warning("Auto-upgrade unavailable: %s. Run: uv pip install 'hindsight-client>=%s'",
-                               outcome.reason, _MIN_CLIENT_VERSION)
-            else:
-                logger.warning("Auto-upgrade failed: %s. Run: uv pip install 'hindsight-client>=%s'",
-                               (outcome.stderr or "").strip() or "install error", _MIN_CLIENT_VERSION)
+        if Version(installed) not in supported:
+            with _client_upgrade_lock:
+                # Another provider may have repaired the process environment
+                # while this caller waited. Re-read before invoking the package
+                # manager so concurrent gateway sessions share one repair.
+                installed = pkg_version("hindsight-client")
+                if Version(installed) in supported:
+                    return
+                last_failure = _client_upgrade_failures.get(installed)
+                if (
+                    last_failure is not None
+                    and time.monotonic() - last_failure
+                    < _CLIENT_UPGRADE_FAILURE_RETRY_SECONDS
+                ):
+                    logger.debug(
+                        "Skipping repeated hindsight-client %s repair during %.0fs cooldown",
+                        installed,
+                        _CLIENT_UPGRADE_FAILURE_RETRY_SECONDS,
+                    )
+                    return
+                logger.warning(
+                    "hindsight-client %s is outside supported range %s; repairing...",
+                    installed, _HINDSIGHT_RUNTIME_RANGE,
+                )
+                from tools.lazy_deps import install_specs
+                try:
+                    outcome = install_specs([_CLIENT_RUNTIME_SPEC], timeout=120)
+                except Exception:
+                    _client_upgrade_failures[installed] = time.monotonic()
+                    raise
+                if outcome.ok:
+                    _client_upgrade_failures.pop(installed, None)
+                    logger.info("hindsight-client repaired to %s", _HINDSIGHT_RUNTIME_RANGE)
+                elif outcome.blocked:
+                    _client_upgrade_failures[installed] = time.monotonic()
+                    logger.warning(
+                        "Auto-upgrade unavailable: %s. Run: uv pip install '%s'",
+                        outcome.reason, _CLIENT_RUNTIME_SPEC,
+                    )
+                else:
+                    _client_upgrade_failures[installed] = time.monotonic()
+                    logger.warning(
+                        "Auto-upgrade failed: %s. Run: uv pip install '%s'",
+                        (outcome.stderr or "").strip() or "install error", _CLIENT_RUNTIME_SPEC,
+                    )
     except Exception:
         pass  # packaging not available or other issue — proceed anyway
 
@@ -207,6 +245,18 @@ def _run_sync(coro, timeout: float = _DEFAULT_TIMEOUT):
     if future is None:
         raise RuntimeError("Hindsight loop unavailable")
     return future.result(timeout=timeout)
+
+
+def _repair_deleted_working_directory() -> None:
+    """Move the process to a durable cwd if a deleted worktree/temp dir stranded it."""
+    try:
+        os.getcwd()
+        return
+    except OSError:
+        fallback = get_hermes_home()
+        fallback.mkdir(parents=True, exist_ok=True)
+        os.chdir(fallback)
+        logger.warning("Working directory disappeared; switched to %s before starting Hindsight", fallback)
 
 
 RETAIN_SCHEMA = {
@@ -329,6 +379,7 @@ class HindsightMemoryProvider(MemoryProvider):
 
     def __init__(self):
         self._config = self._api_key = self._client = None
+        self._client_lock = threading.Lock()
         self._api_url, self._llm_base_url, self._mode = _DEFAULT_API_URL, "", "cloud"
         self._timeout, self._idle_timeout = _DEFAULT_TIMEOUT, _DEFAULT_IDLE_TIMEOUT
         self._bank_id, self._budget, self._bank_id_template = "hermes", "mid", ""
@@ -344,6 +395,7 @@ class HindsightMemoryProvider(MemoryProvider):
         # drains sequentially (ad-hoc threads raced interpreter shutdown:
         # "cannot schedule new futures" / "Unclosed client session").
         self._retain_queue: queue.Queue = queue.Queue()
+        self._writer_lock = threading.RLock()
         self._writer_thread: threading.Thread | None = None
         self._sync_thread = None  # legacy alias external callers may join; points at the writer
         self._shutting_down = threading.Event()
@@ -466,26 +518,31 @@ class HindsightMemoryProvider(MemoryProvider):
         value = self._config.get(key)
         return _parse_int_setting(os.environ.get(env_var, env_default) if value is None else value, default)
 
+    def _embedded_runtime_config(self) -> dict[str, Any]:
+        cfg = self._config or {}
+        self._idle_timeout = self._int_setting(
+            "idle_timeout", "HINDSIGHT_IDLE_TIMEOUT", _DEFAULT_IDLE_TIMEOUT, env_default=self._idle_timeout,
+        )
+        runtime_config: dict[str, Any] = dict(cfg)
+        runtime_config["idle_timeout"] = self._idle_timeout
+        if self._llm_base_url:
+            runtime_config["llm_base_url"] = self._llm_base_url
+        return runtime_config
+
     def _new_embedded_client(self):
         available, reason = _check_local_runtime()
         if not available:
             raise RuntimeError("Hindsight local runtime is unavailable" + (f": {reason}" if reason else ""))
         _ensure_client_dependency()
-        from hindsight import HindsightEmbedded
-        HindsightEmbedded.__del__ = lambda self: None
-        cfg = self._config
-        llm_provider = _daemon_llm_provider(cfg.get("llm_provider", ""))
-        logger.debug("Creating HindsightEmbedded client (profile=%s, provider=%s)",
-                     cfg.get("profile", "hermes"), llm_provider)
-        self._idle_timeout = self._int_setting(
-            "idle_timeout", "HINDSIGHT_IDLE_TIMEOUT", _DEFAULT_IDLE_TIMEOUT, env_default=self._idle_timeout,
+        cfg = self._config or {}
+        runtime_config = self._embedded_runtime_config()
+        profile = cfg.get("profile", "hermes")
+        logger.debug("Creating managed embedded Hindsight client (profile=%s, provider=%s)",
+                     profile, _daemon_llm_provider(cfg.get("llm_provider", "")))
+        return _ManagedEmbeddedHindsight(
+            profile=profile,
+            daemon_config=_build_embedded_profile_env(runtime_config),
         )
-        kwargs = dict(profile=cfg.get("profile", "hermes"), llm_provider=llm_provider,
-                      llm_api_key=_embedded_llm_api_key(cfg), llm_model=cfg.get("llm_model", ""),
-                      idle_timeout=self._idle_timeout)
-        if self._llm_base_url:
-            kwargs["llm_base_url"] = self._llm_base_url
-        return HindsightEmbedded(**kwargs)
 
     def _new_cloud_client(self):
         _ensure_client_dependency()
@@ -499,9 +556,25 @@ class HindsightMemoryProvider(MemoryProvider):
 
     def _get_client(self):
         """Return the cached Hindsight client (created once, reused)."""
-        if self._client is None:
-            self._client = self._new_embedded_client() if self._mode == "local_embedded" else self._new_cloud_client()
-        return self._client
+        with self._client_lock:
+            if self._client is None:
+                if self._shutting_down.is_set():
+                    raise RuntimeError("Hindsight provider is shutting down")
+                self._client = (
+                    self._new_embedded_client()
+                    if self._mode == "local_embedded"
+                    else self._new_cloud_client()
+                )
+            return self._client
+
+    def _detach_client(self, expected=None):
+        """Atomically detach the cached client, optionally only if it is *expected*."""
+        with self._client_lock:
+            if expected is not None and self._client is not expected:
+                return None
+            client = self._client
+            self._client = None
+            return client
 
     def _run_sync(self, coro):
         """Schedule *coro* on the shared loop using the configured timeout."""
@@ -510,28 +583,33 @@ class HindsightMemoryProvider(MemoryProvider):
     def _run_hindsight_operation(self, operation):
         """Run an async client operation; for local_embedded, a stale-daemon
         connection failure recreates the client and retries once."""
+        client = self._get_client()
         try:
-            return self._run_sync(operation(self._get_client()))
+            return self._run_sync(operation(client))
         except Exception as exc:
             text = f"{type(exc).__name__}: {exc}".lower()
             if self._mode != "local_embedded" or not any(m in text for m in _RETRIABLE_CONNECTION_MARKERS):
                 raise
             logger.info("Hindsight embedded daemon appears unreachable; recreating client and retrying once: %s", exc)
-            self._client = None
-            self._client = client = self._get_client()
-            return self._run_sync(operation(client))
+            stale_client = self._detach_client(expected=client)
+            if stale_client is not None:
+                with contextlib.suppress(Exception):
+                    self._run_sync(stale_client.aclose())
+            return self._run_sync(operation(self._get_client()))
 
     # -- retain writer thread + server-side visibility -------------------------
 
-    def _ensure_writer(self) -> None:
+    def _ensure_writer(self) -> bool:
         """Lazy-start the single retain-writer thread (tools-only providers never pay for it)."""
-        if (thread := self._writer_thread) is not None and thread.is_alive():
-            return
-        # A previous writer may have exited after shutdown(); allow the fresh one to drain.
-        self._shutting_down.clear()
-        thread = spawn_context_thread(self._writer_loop, name="hindsight-writer")
-        self._writer_thread = self._sync_thread = thread
-        thread.start()
+        with self._writer_lock:
+            if self._shutting_down.is_set():
+                return False
+            if (thread := self._writer_thread) is not None and thread.is_alive():
+                return True
+            thread = spawn_context_thread(self._writer_loop, name="hindsight-writer")
+            self._writer_thread = self._sync_thread = thread
+            thread.start()
+            return True
 
     def _register_atexit(self) -> None:
         """Idempotent atexit drain: a CLI exit that skips MemoryManager.shutdown_all()
@@ -831,21 +909,24 @@ class HindsightMemoryProvider(MemoryProvider):
 
     def _daemon_start_worker(self) -> None:
         import traceback
-        log_path = get_hermes_home() / "logs" / "hindsight-embed.log"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-
-        def _log(text: str) -> None:
-            with open(log_path, "a", encoding="utf-8") as f:
-                f.write(text)
-
+        log_path = None
         try:
+            log_path = get_hermes_home() / "logs" / "hindsight-embed.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+
+            def _log(text: str) -> None:
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(text)
+
+            _repair_deleted_working_directory()
             # Rich console -> our log file (redirecting global fds would capture other threads).
             import hindsight_embed.daemon_embed_manager as dem
             from rich.console import Console
             dem.console = Console(file=open(log_path, "a", encoding="utf-8"), force_terminal=False)
 
             client = self._get_client()
-            profile = self._config.get("profile", "hermes")
+            runtime_config = self._embedded_runtime_config()
+            profile = runtime_config.get("profile", "hermes")
             # Profile .env out of sync with config -> rewrite and restart a running daemon.
             # Fail-closed on key material: when this process holds no key (no secret
             # scope on this thread) but the file does, a rewrite would destroy the
@@ -853,12 +934,16 @@ class HindsightMemoryProvider(MemoryProvider):
             # stop: restarting the daemon now would boot it keyless, which is the
             # exact outage this guards against. _get_client() above already passed
             # whatever key WAS available into the in-process client kwargs.
-            if _load_simple_env(_embedded_profile_env_path(self._config)) != _build_embedded_profile_env(self._config):
-                if _may_rewrite_profile_env(self._config):
-                    _materialize_embedded_profile_env(self._config)
-                    if client._manager.is_running(profile):
+            if _load_simple_env(_embedded_profile_env_path(runtime_config)) != _build_embedded_profile_env(runtime_config):
+                if _may_rewrite_profile_env(runtime_config):
+                    _materialize_embedded_profile_env(runtime_config)
+                    if not isinstance(client, _ManagedEmbeddedHindsight):
+                        raise RuntimeError("local_embedded mode did not create a managed Hindsight client")
+                    restarted, stale_client = client.restart_daemon_if_running()
+                    if stale_client is not None:
+                        self._run_sync(stale_client.aclose())
+                    if restarted:
                         _log("\n=== Config changed, restarting daemon ===\n")
-                        client._manager.stop(profile)
                 else:
                     logger.warning(
                         "Hindsight profile env for %r holds an LLM API key this process cannot see "
@@ -868,7 +953,11 @@ class HindsightMemoryProvider(MemoryProvider):
             client._ensure_started()
             _log("\n=== Daemon started successfully ===\n")
         except Exception as e:
-            _log(f"\n=== Daemon startup failed: {e} ===\n" + traceback.format_exc())
+            if log_path is not None:
+                with contextlib.suppress(Exception):
+                    with open(log_path, "a", encoding="utf-8") as f:
+                        f.write(f"\n=== Daemon startup failed: {e} ===\n" + traceback.format_exc())
+            logger.exception("Hindsight embedded daemon startup failed")
 
     def system_prompt_block(self) -> str:
         mode = self._memory_mode if self._memory_mode in _SYSTEM_PROMPT_TAILS else "hybrid"
@@ -1092,11 +1181,15 @@ class HindsightMemoryProvider(MemoryProvider):
             self._session_turns.clear()
             self._last_retained_turn_count = 0
 
-    def _enqueue_retain(self, job: Callable[[], None]) -> None:
+    def _enqueue_retain(self, job: Callable[[], None]) -> bool:
         """Hand *job* to the (lazily started) writer and arm the atexit drain."""
-        self._ensure_writer()
-        self._register_atexit()
-        self._retain_queue.put(job)
+        with self._writer_lock:
+            if not self._ensure_writer():
+                logger.debug("Retain enqueue skipped: provider is shutting down")
+                return False
+            self._register_atexit()
+            self._retain_queue.put(job)
+            return True
 
     # -- tools -------------------------------------------------------------------
 
@@ -1205,37 +1298,30 @@ class HindsightMemoryProvider(MemoryProvider):
                      self._session_id, self._parent_session_id, reset, self._document_id)
 
     def _close_client(self) -> None:
-        if self._mode != "local_embedded":
-            self._run_sync(self._client.aclose())
-            return
-        # HindsightEmbedded.close() closes its sync client from this thread ("attached
-        # to a different loop" before aiohttp releases the session): aclose the inner
-        # client on the shared loop first, then let the wrapper clean up bookkeeping.
-        inner_client = getattr(self._client, "_client", None)
-        if inner_client is not None and hasattr(inner_client, "aclose"):
-            _run_sync(inner_client.aclose())
-            with contextlib.suppress(Exception):
-                self._client._client = None
-        with contextlib.suppress(RuntimeError):
-            self._client.close()
+        client = self._detach_client()
+        if client is not None:
+            self._run_sync(client.aclose())
 
     def shutdown(self) -> None:
         logger.debug("Hindsight shutdown: stopping writer + waiting for background threads")
-        # Stop accepting retain jobs first so late sync_turn() calls are dropped.
-        self._shutting_down.set()
+        # Linearize the terminal shutdown gate with enqueue/start: a retain that
+        # owns the writer lock first lands before the sentinel and drains; a
+        # later enqueue sees the flag and cannot resurrect the writer/client.
+        with self._writer_lock:
+            self._shutting_down.set()
+            writer = self._writer_thread
+            if writer is not None and writer.is_alive():
+                self._retain_queue.put(_WRITER_SENTINEL)
         # The writer finishes in-flight work then exits on the sentinel; the
         # bounded join keeps shutdown predictable even if the daemon is wedged.
-        if (writer := self._writer_thread) is not None and writer.is_alive():
-            self._retain_queue.put(_WRITER_SENTINEL)
+        if writer is not None and writer.is_alive():
             writer.join(timeout=10.0)
             if writer.is_alive():
                 logger.warning("Hindsight writer did not stop within 10s; abandoning %d pending retain(s)",
                                self._retain_queue.qsize())
         self._join_prefetch(5.0)
-        if self._client is not None:
-            with contextlib.suppress(Exception):
-                self._close_client()
-            self._client = None
+        with contextlib.suppress(Exception):
+            self._close_client()
         # The module-global loop is intentionally NOT stopped: it's shared by every
         # provider in the process (one per gateway chat session); stopping it would
         # strand siblings' aiohttp sessions ("Unclosed client session"). Daemon
